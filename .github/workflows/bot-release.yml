@@ -140,7 +140,7 @@ jobs:
         run: |
           gh release delete bot-latest --yes --cleanup-tag --repo "$REPO" || true
           cat > notes.md << NOTES
-          ## Install the Telegram bot on your own device (works with BDIX too)
+          ## Install on your own device (works with BDIX too) - no bot token needed
 
           **Windows (PowerShell)**
           \`\`\`
@@ -164,7 +164,8 @@ jobs:
           scoop install moviebox-tgbot
           \`\`\`
 
-          Then run: \`moviebox-tgbot\` (it asks for your bot token once and remembers it).
+          Then run: \`moviebox-tgbot\`. It opens in your browser: no Telegram and no bot token needed.
+          To run it as a Telegram bot instead: \`moviebox-tgbot --token YOUR_BOT_TOKEN\` (remembered after the first time).
           NOTES
           gh release create bot-latest out/* --repo "$REPO" --title "Telegram Bot (latest)" --notes-file notes.md --target "${{ github.sha }}"
 
