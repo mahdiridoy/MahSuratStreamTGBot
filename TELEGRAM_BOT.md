@@ -37,7 +37,11 @@ Termux:   pkg update && pkg install -y curl tar
           curl -fsSL https://github.com/<OWNER>/<REPO>/releases/download/bot-latest/install-bot.sh | bash
 Scoop:    scoop bucket add moviebox-bot https://github.com/<OWNER>/<REPO>
           scoop install moviebox-tgbot
-Then run `moviebox-tgbot` (asks for the token once, remembers it).
+Then run `moviebox-tgbot`: **no bot token needed**. It opens a chat page in your browser (the same bot,
+running on your computer, with no Telegram involved). To run it as a real Telegram bot instead, give it your
+own token once: `moviebox-tgbot --token YOUR_BOT_TOKEN` (it is remembered). One token = one bot, so every
+person who wants their own Telegram bot needs their own token from @BotFather; people who only want to
+watch can use the app in the browser, or simply use your hosted bot in Telegram.
 
 If both the GitHub copy and your device run at once, your device wins (the GitHub copy backs off for 5 minutes).
 
