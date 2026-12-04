@@ -1,9 +1,9 @@
 {
-  "version": "2026.11.28.27",
+  "version": "2026.12.04.30",
   "description": "MahSurat Stream Bot (search all providers, play in Telegram / MX Player / VLC)",
   "homepage": "https://github.com/mahdiridoy/MahSuratStreamTGBot",
   "license": "MIT|Apache-2.0",
   "url": "https://github.com/mahdiridoy/MahSuratStreamTGBot/releases/download/bot-latest/MovieBoxBot_Windows_x64.zip",
-  "hash": "4db35e876f8b72c7dc86a76cf406ff969c2984bffd1f354e4c97071fdb2864c1",
+  "hash": "47b3ad3c3d2f34061a5ec3818900e61ab42aafed8bf355db7a0d2504fc01e96a",
   "bin": "moviebox-tgbot.exe"
 }
