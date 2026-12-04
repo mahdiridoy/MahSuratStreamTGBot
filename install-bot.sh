@@ -28,8 +28,9 @@ tar -xzf "$TMP/bot.tar.gz" -C "$TMP"
 install -m 755 "$TMP/$BIN" "$DIR/$BIN"
 echo "+ Installed $DIR/$BIN"
 
-# cloudflared = free tunnel used by the in-Telegram player
-if ! command -v cloudflared >/dev/null 2>&1 && [ ! -x "$DIR/cloudflared" ]; then
+# cloudflared = free tunnel, only needed to run the bot inside Telegram:
+#   MOVIEBOX_TELEGRAM=1 curl -fsSL .../install-bot.sh | bash
+if [ "${MOVIEBOX_TELEGRAM:-0}" = 1 ] && ! command -v cloudflared >/dev/null 2>&1 && [ ! -x "$DIR/cloudflared" ]; then
   if [ "$TERMUX" = 1 ]; then
     pkg install -y cloudflared || echo "! could not install cloudflared (player buttons will be disabled)"
   else
@@ -43,5 +44,6 @@ case ":$PATH:" in *":$DIR:"*) ;; *) echo "! add $DIR to your PATH:  export PATH=
 [ "$TERMUX" = 1 ] && command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
 
 echo
-echo "Done. Start the bot with:  $BIN"
-echo "(first run asks for your bot token, then remembers it)"
+echo "Done. Start the app with:  $BIN"
+echo "It opens in your browser (or open the address it prints). No Telegram and no bot token needed."
+echo "To run it as a Telegram bot instead:  $BIN --token YOUR_BOT_TOKEN"
