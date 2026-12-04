@@ -58,6 +58,15 @@ impl Tg {
         }
     }
 
+    /// A Telegram look-alike at another address (local mode).
+    fn with_base(base: String) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
+        Self { http, base }
+    }
+
     async fn call(&self, method: &str, body: &Value) -> Result<Value, String> {
         let resp = self
             .http
@@ -2068,6 +2077,425 @@ async fn handle_update(ctx: Ctx, upd: Value) {
     }
 }
 
+// ---------------------------------------------- Local mode (no Telegram, no token)
+//
+// `moviebox-tgbot` without a bot token opens a chat page in the browser. The bot
+// itself is unchanged: it talks to a tiny built-in "Telegram" (the /fakebot/
+// routes below) and this page shows its messages and buttons.
+
+static LOCAL_HUB: std::sync::OnceLock<Arc<LocalHub>> = std::sync::OnceLock::new();
+
+/// Chat id of the one local user.
+const LOCAL_CHAT: i64 = 1;
+
+#[derive(Default)]
+struct LocalInner {
+    version: u64,
+    next_message: i64,
+    next_update: i64,
+    messages: Vec<LocalMessage>,
+    updates: std::collections::VecDeque<Value>,
+}
+
+#[derive(Clone)]
+struct LocalMessage {
+    id: i64,
+    from_user: bool,
+    text: String,
+    photo: Option<String>,
+    keyboard: Value,
+    deleted: bool,
+}
+
+struct LocalHub {
+    inner: Mutex<LocalInner>,
+    /// wakes the bot's getUpdates when the user sends something
+    updates_notify: tokio::sync::Notify,
+    /// wakes the page when a message changes
+    state_notify: tokio::sync::Notify,
+}
+
+fn local_hub() -> Option<&'static Arc<LocalHub>> {
+    LOCAL_HUB.get()
+}
+
+fn local_enable() -> &'static Arc<LocalHub> {
+    LOCAL_HUB.get_or_init(|| {
+        Arc::new(LocalHub {
+            inner: Mutex::new(LocalInner {
+                next_message: 1,
+                next_update: 1,
+                ..Default::default()
+            }),
+            updates_notify: tokio::sync::Notify::new(),
+            state_notify: tokio::sync::Notify::new(),
+        })
+    })
+}
+
+impl LocalHub {
+    fn bump(&self, g: &mut LocalInner) {
+        g.version += 1;
+        self.state_notify.notify_waiters();
+    }
+
+    fn add_message(
+        &self,
+        from_user: bool,
+        text: &str,
+        photo: Option<String>,
+        keyboard: Value,
+    ) -> i64 {
+        let Ok(mut g) = self.inner.lock() else {
+            return 0;
+        };
+        let id = g.next_message;
+        g.next_message += 1;
+        g.messages.push(LocalMessage {
+            id,
+            from_user,
+            text: text.to_string(),
+            photo,
+            keyboard,
+            deleted: false,
+        });
+        self.bump(&mut g);
+        id
+    }
+
+    /// false when the message does not exist (like Telegram's "not found").
+    fn edit_message(&self, id: i64, text: &str, keyboard: Value) -> bool {
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        let Some(m) = g.messages.iter_mut().find(|m| m.id == id && !m.deleted) else {
+            return false;
+        };
+        m.text = text.to_string();
+        m.keyboard = keyboard;
+        self.bump(&mut g);
+        true
+    }
+
+    fn delete_message(&self, id: i64) {
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(m) = g.messages.iter_mut().find(|m| m.id == id) {
+                m.deleted = true;
+            }
+            self.bump(&mut g);
+        }
+    }
+
+    fn push_update(&self, build: impl FnOnce(i64) -> Value) {
+        if let Ok(mut g) = self.inner.lock() {
+            let id = g.next_update;
+            g.next_update += 1;
+            g.updates.push_back(build(id));
+        }
+        self.updates_notify.notify_one();
+    }
+
+    /// The user typed a message.
+    fn user_says(&self, text: &str) {
+        let mid = self.add_message(true, text, None, Value::Null);
+        self.push_update(|uid| {
+            json!({"update_id": uid, "message": {
+                "message_id": mid,
+                "from": {"id": LOCAL_CHAT, "is_bot": false},
+                "chat": {"id": LOCAL_CHAT, "type": "private"},
+                "text": text
+            }})
+        });
+    }
+
+    /// The user pressed a button of a bot message.
+    fn user_clicks(&self, message_id: i64, data: &str) {
+        self.push_update(|uid| {
+            json!({"update_id": uid, "callback_query": {
+                "id": format!("local{uid}"),
+                "from": {"id": LOCAL_CHAT, "is_bot": false},
+                "message": {"message_id": message_id, "chat": {"id": LOCAL_CHAT, "type": "private"}},
+                "data": data
+            }})
+        });
+    }
+
+    async fn get_updates(&self, offset: i64, timeout: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(timeout.min(25));
+        loop {
+            if let Ok(mut g) = self.inner.lock() {
+                g.updates
+                    .retain(|u| u["update_id"].as_i64().unwrap_or(0) >= offset);
+                if !g.updates.is_empty() {
+                    let all: Vec<Value> = g.updates.iter().cloned().collect();
+                    return json!({"ok": true, "result": all});
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return json!({"ok": true, "result": []});
+            }
+            let _ = tokio::time::timeout(deadline - now, self.updates_notify.notified()).await;
+        }
+    }
+
+    /// The Telegram Bot API calls the bot makes.
+    async fn bot_api(&self, method: &str, body: &Value) -> Value {
+        let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+        let keyboard = body.get("reply_markup").cloned().unwrap_or(Value::Null);
+        match method {
+            "sendMessage" => {
+                let id = self.add_message(false, text, None, keyboard);
+                json!({"ok": true, "result": {"message_id": id, "chat": {"id": LOCAL_CHAT}}})
+            }
+            "sendPhoto" => {
+                let photo = body
+                    .get("photo")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let caption = body.get("caption").and_then(Value::as_str).unwrap_or("");
+                let id = self.add_message(false, caption, photo, keyboard);
+                json!({"ok": true, "result": {"message_id": id, "chat": {"id": LOCAL_CHAT}}})
+            }
+            "editMessageText" => {
+                let id = body.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                if self.edit_message(id, text, keyboard) {
+                    json!({"ok": true, "result": true})
+                } else {
+                    json!({"ok": false, "description": "Bad Request: message to edit not found"})
+                }
+            }
+            "deleteMessage" => {
+                let id = body.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                self.delete_message(id);
+                json!({"ok": true, "result": true})
+            }
+            "getUpdates" => {
+                let offset = body.get("offset").and_then(Value::as_i64).unwrap_or(0);
+                let timeout = body.get("timeout").and_then(Value::as_u64).unwrap_or(0);
+                self.get_updates(offset, timeout).await
+            }
+            _ => json!({"ok": true, "result": true}),
+        }
+    }
+
+    /// Messages for the page; waits until something changed after `since`.
+    async fn state(&self, since: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let notified = self.state_notify.notified();
+            if let Ok(g) = self.inner.lock() {
+                if g.version != since || Instant::now() >= deadline {
+                    let msgs: Vec<Value> = g
+                        .messages
+                        .iter()
+                        .filter(|m| !m.deleted)
+                        .map(|m| {
+                            json!({
+                                "id": m.id,
+                                "user": m.from_user,
+                                "text": m.text,
+                                "photo": m.photo,
+                                "keyboard": m.keyboard
+                            })
+                        })
+                        .collect();
+                    return json!({"version": g.version, "messages": msgs});
+                }
+            }
+            let now = Instant::now();
+            let _ = tokio::time::timeout(deadline.saturating_duration_since(now), notified).await;
+        }
+    }
+}
+
+fn header_of<'a>(hdrs: &'a [(String, String)], name: &str) -> &'a str {
+    hdrs.iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("")
+}
+
+async fn read_body(
+    sock: &mut tokio::net::TcpStream,
+    buf: &[u8],
+    hdrs: &[(String, String)],
+) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let start = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(buf.len());
+    let mut body = buf[start..].to_vec();
+    let want: usize = header_of(hdrs, "content-length")
+        .parse()
+        .unwrap_or(0)
+        .min(1 << 20);
+    let mut tmp = [0u8; 4096];
+    while body.len() < want {
+        match sock.read(&mut tmp).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => body.extend_from_slice(&tmp[..n]),
+        }
+    }
+    body
+}
+
+/// Routes of local mode: the page, the page's API, and the fake Bot API.
+async fn local_route(
+    sock: &mut tokio::net::TcpStream,
+    hub: &Arc<LocalHub>,
+    method: &str,
+    path: &str,
+    query: &str,
+    hdrs: &[(String, String)],
+    buf: &[u8],
+) {
+    // Only this computer may talk to it (no other web page, no DNS tricks).
+    let host = header_of(hdrs, "host");
+    if !(host.starts_with("127.0.0.1")
+        || host.starts_with("localhost")
+        || host.starts_with("[::1]"))
+    {
+        http_simple(sock, 403, "Forbidden", "text/plain", b"forbidden").await;
+        return;
+    }
+    if path == "/" && method == "GET" {
+        let page = LOCAL_HTML.as_bytes();
+        http_simple(sock, 200, "OK", "text/html; charset=utf-8", page).await;
+        return;
+    }
+    let body: Value = if method == "POST" {
+        if !header_of(hdrs, "content-type").starts_with("application/json") {
+            http_simple(
+                sock,
+                415,
+                "Unsupported Media Type",
+                "text/plain",
+                b"json only",
+            )
+            .await;
+            return;
+        }
+        let raw = read_body(sock, buf, hdrs).await;
+        serde_json::from_slice(&raw).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let reply: Value = if let Some(m) = path.strip_prefix("/fakebot/") {
+        hub.bot_api(m, &body).await
+    } else {
+        match path {
+            "/local/state" => {
+                let since = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("v="))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(u64::MAX);
+                hub.state(since).await
+            }
+            "/local/send" => {
+                let text = body
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if !text.is_empty() {
+                    hub.user_says(text);
+                }
+                json!({"ok": true})
+            }
+            "/local/click" => {
+                let id = body.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+                let data = body.get("data").and_then(Value::as_str).unwrap_or("");
+                if !data.is_empty() {
+                    hub.user_clicks(id, data);
+                }
+                json!({"ok": true})
+            }
+            _ => {
+                http_simple(sock, 404, "Not Found", "text/plain", b"not found").await;
+                return;
+            }
+        }
+    };
+    let bytes = serde_json::to_vec(&reply).unwrap_or_default();
+    http_simple(sock, 200, "OK", "application/json", &bytes).await;
+}
+
+const LOCAL_HTML: &str = r##"<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MahSurat Stream</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:#0e1621;color:#e8eef5;font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
+#app{display:flex;flex-direction:column;height:100%;max-width:780px;margin:0 auto}
+header{padding:12px 16px;background:#17212b;font-weight:600;display:flex;gap:10px;align-items:center}
+header small{font-weight:400;color:#7f91a4}
+#chat{flex:1;overflow-y:auto;padding:12px 12px 4px;display:flex;flex-direction:column;gap:8px}
+.m{max-width:88%;padding:8px 12px;border-radius:14px;background:#182533;white-space:pre-wrap;word-break:break-word;align-self:flex-start}
+.m.user{align-self:flex-end;background:#2b5278}
+.m img{display:block;max-width:100%;max-height:420px;border-radius:10px;margin-bottom:6px}
+.m a{color:#6ab3f3}
+.m code{background:#0e1621;padding:1px 5px;border-radius:5px;user-select:all}
+.kb{display:flex;flex-direction:column;gap:5px;margin-top:8px}
+.row{display:flex;gap:5px}
+.kb button{flex:1;background:#2b3a4a;color:#e8eef5;border:0;border-radius:9px;padding:9px 8px;font:inherit;cursor:pointer}
+.kb button:hover{background:#365068}
+form{display:flex;gap:8px;padding:10px;background:#17212b}
+input{flex:1;border:0;border-radius:20px;padding:11px 16px;background:#0e1621;color:#e8eef5;font:inherit;outline:none}
+form button{border:0;border-radius:20px;padding:0 20px;background:#2b7cd3;color:#fff;font:inherit;cursor:pointer}
+#toast{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);background:#000c;padding:8px 14px;border-radius:10px;display:none}
+</style></head><body><div id="app">
+<header>&#127916; MahSurat Stream <small>runs on this computer &middot; no Telegram needed</small></header>
+<div id="chat"></div>
+<form id="f"><input id="q" autocomplete="off" placeholder="Type a movie or series name..."><button>Send</button></form>
+</div><div id="toast"></div>
+<script>
+var chat=document.getElementById("chat"),ver=-1,started=false;
+function post(u,b){return fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});}
+function toast(t){var e=document.getElementById("toast");e.textContent=t;e.style.display="block";setTimeout(function(){e.style.display="none";},1800);}
+function copy(t){(navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(function(){toast("Link copied");}).catch(function(){window.prompt("Copy this link:",t);});}
+function press(m,b){
+  if(b.callback_data){post("/local/click",{message_id:m.id,data:b.callback_data});}
+  else if(b.web_app&&b.web_app.url){window.open(b.web_app.url,"_blank");}
+  else if(b.url){window.open(b.url,"_blank");}
+  else if(b.copy_text){copy(b.copy_text.text);}
+}
+function render(msgs){
+  var near=chat.scrollHeight-chat.scrollTop-chat.clientHeight<140;
+  chat.innerHTML="";
+  msgs.forEach(function(m){
+    var d=document.createElement("div");d.className="m"+(m.user?" user":"");
+    if(m.photo){var i=document.createElement("img");i.src=m.photo;i.onerror=function(){i.remove();};d.appendChild(i);}
+    var t=document.createElement("div");
+    if(m.user){t.textContent=m.text;}else{t.innerHTML=m.text;}
+    d.appendChild(t);
+    var rows=m.keyboard&&m.keyboard.inline_keyboard;
+    if(rows&&rows.length){
+      var kb=document.createElement("div");kb.className="kb";
+      rows.forEach(function(r){var row=document.createElement("div");row.className="row";
+        r.forEach(function(b){var x=document.createElement("button");x.textContent=b.text;x.onclick=function(){press(m,b);};row.appendChild(x);});
+        kb.appendChild(row);});
+      d.appendChild(kb);
+    }
+    chat.appendChild(d);
+  });
+  if(near||ver<0)chat.scrollTop=chat.scrollHeight;
+}
+function poll(){
+  fetch("/local/state?v="+ver).then(function(r){return r.json();}).then(function(s){
+    if(s.version!==ver){ver=s.version;render(s.messages);}
+    if(!started&&s.messages.length===0){started=true;post("/local/send",{text:"/start"});}
+    poll();
+  }).catch(function(){setTimeout(poll,1500);});
+}
+document.getElementById("f").onsubmit=function(e){e.preventDefault();var q=document.getElementById("q");var t=q.value.trim();if(t){post("/local/send",{text:t});q.value="";}};
+poll();
+</script></body></html>"##;
+
 // ----------------------------------------------- Built-in player/stream server
 
 #[derive(Clone)]
@@ -2495,14 +2923,24 @@ async fn serve_conn(
     let method = it.next().unwrap_or("").to_string();
     let target = it.next().unwrap_or("/").to_string();
     let mut range: Option<String> = None;
+    let mut hdrs: Vec<(String, String)> = Vec::new();
     for l in lines {
         if let Some((n, v)) = l.split_once(':') {
-            if n.trim().eq_ignore_ascii_case("range") {
+            let name = n.trim().to_ascii_lowercase();
+            if name == "range" {
                 range = Some(v.trim().to_string());
             }
+            hdrs.push((name, v.trim().to_string()));
         }
     }
     let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    // Local mode (no Telegram): the chat page and the built-in fake Telegram.
+    if let Some(hub) = local_hub() {
+        if path == "/" || path.starts_with("/local/") || path.starts_with("/fakebot/") {
+            local_route(&mut sock, hub, &method, path, query, &hdrs, &buf).await;
+            return;
+        }
+    }
     // For uptime monitors (UptimeRobot, Render health check).
     if path == "/health" || path == "/" {
         http_simple(&mut sock, 200, "OK", "text/plain", b"ok").await;
@@ -3201,6 +3639,8 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut arg_token: Option<String> = None;
     let mut arg_allow: Option<String> = None;
+    let mut arg_local = false;
+    let mut arg_port: Option<u16> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -3212,9 +3652,14 @@ async fn main() {
                 arg_allow = Some(args[i + 1].clone());
                 i += 1;
             }
+            "--local" => arg_local = true,
+            "--port" if i + 1 < args.len() => {
+                arg_port = args[i + 1].parse().ok();
+                i += 1;
+            }
             "--help" | "-h" => {
                 println!(
-                    "moviebox-tgbot [--token BOT_TOKEN] [--allow CHAT_ID,CHAT_ID]\n\nThe token and allowed ids are saved, so next time just run: moviebox-tgbot"
+                    "moviebox-tgbot                      no token: opens the app in your browser (no Telegram needed)\nmoviebox-tgbot --token BOT_TOKEN    run as a Telegram bot [--allow CHAT_ID,CHAT_ID]\nmoviebox-tgbot --local [--port N]   force the browser app\n\nThe token and allowed ids are saved, so next time just run: moviebox-tgbot"
                 );
                 return;
             }
@@ -3226,24 +3671,19 @@ async fn main() {
     let env_token = std::env::var("BOT_TOKEN")
         .ok()
         .filter(|t| !t.trim().is_empty());
-    let mut token = arg_token.or(env_token).or_else(|| read_config("token"));
-    if token.is_none() {
-        use std::io::{BufRead, IsTerminal, Write};
-        if std::io::stdin().is_terminal() {
-            print!("Paste your Telegram bot token (from @BotFather): ");
-            let _ = std::io::stdout().flush();
-            let mut line = String::new();
-            let _ = std::io::stdin().lock().read_line(&mut line);
-            let t = line.trim().to_string();
-            if !t.is_empty() {
-                token = Some(t);
-            }
-        }
-    }
-    let token = match token {
+    let token_opt = arg_token.or(env_token).or_else(|| read_config("token"));
+    // No bot token (or --local): run the app in the browser instead of Telegram.
+    let local_mode = {
+        use std::io::IsTerminal;
+        arg_local || (token_opt.is_none() && std::io::stdin().is_terminal())
+    };
+    let token = match token_opt {
+        _ if local_mode => "local".to_string(),
         Some(t) => t.trim().to_string(),
         None => {
-            eprintln!("BOT_TOKEN is not set (use --token or the BOT_TOKEN variable)");
+            eprintln!(
+                "BOT_TOKEN is not set (use --token or the BOT_TOKEN variable, or run it in a terminal for the browser app)"
+            );
             std::process::exit(1);
         }
     };
@@ -3263,9 +3703,31 @@ async fn main() {
         .or_else(|| std::env::var("RENDER_EXTERNAL_URL").ok())
         .map(|u| u.trim().trim_end_matches('/').to_string())
         .filter(|u| u.starts_with("http"));
-    let hosted = public_url.is_some();
-    if !on_github && !hosted {
+    let hosted = public_url.is_some() && !local_mode;
+    if !on_github && !hosted && !local_mode {
         write_config(&token, &allow_raw);
+    }
+    // Local mode: find a free port on this computer first (the fake Telegram lives there).
+    let mut local_listener: Option<tokio::net::TcpListener> = None;
+    let mut local_base = String::new();
+    if local_mode {
+        local_enable();
+        let first = arg_port.unwrap_or(8787);
+        for p in first..first.saturating_add(20) {
+            if let Ok(l) = tokio::net::TcpListener::bind(("127.0.0.1", p)).await {
+                let real = l.local_addr().map(|a| a.port()).unwrap_or(p);
+                local_base = format!("http://127.0.0.1:{real}");
+                local_listener = Some(l);
+                break;
+            }
+            if first == 0 {
+                break;
+            }
+        }
+        if local_listener.is_none() {
+            eprintln!("Could not open a local port. Close other copies of the app and try again.");
+            std::process::exit(1);
+        }
     }
     let allowed: Vec<i64> = allow_raw
         .split(',')
@@ -3278,7 +3740,11 @@ async fn main() {
         .or(if on_github { Some(345) } else { None });
 
     let ctx = Ctx {
-        tg: Tg::new(&token),
+        tg: if local_mode {
+            Tg::with_base(format!("{local_base}/fakebot"))
+        } else {
+            Tg::new(&token)
+        },
         svc: MovieBoxService::new(),
         states: Arc::new(Mutex::new(HashMap::new())),
         allowed: Arc::new(allowed),
@@ -3292,13 +3758,25 @@ async fn main() {
     } else {
         "127.0.0.1:0".to_string()
     };
-    match tokio::net::TcpListener::bind(&bind_addr).await {
+    let bound = match local_listener {
+        Some(l) => Ok(l),
+        None => tokio::net::TcpListener::bind(&bind_addr).await,
+    };
+    match bound {
         Ok(listener) => {
             let port = listener.local_addr().map(|a| a.port()).unwrap_or(8787);
             spawn_keep_warm();
-            spawn_shutdown_notice(ctx.streams.clone(), ctx.tg.clone());
+            if !local_mode {
+                spawn_shutdown_notice(ctx.streams.clone(), ctx.tg.clone());
+            }
             tokio::spawn(server_task(listener, ctx.streams.clone(), ctx.tg.clone()));
-            match public_url.clone() {
+            match public_url.clone().filter(|_| !local_mode) {
+                _ if local_mode => {
+                    // Local: Play / Download links point to this computer.
+                    if let Ok(mut g) = ctx.base.lock() {
+                        *g = Some(local_base.clone());
+                    }
+                }
                 Some(url) => {
                     // Hosted: the service already has a public https address.
                     if let Ok(mut g) = ctx.base.lock() {
@@ -3341,6 +3819,16 @@ async fn main() {
             "local"
         }
     );
+    if local_mode {
+        println!();
+        println!("  MahSurat Stream is running on this computer:  {local_base}");
+        println!("  It opens in your browser. Close this window to stop it.");
+        println!("  (To run as a Telegram bot instead: moviebox-tgbot --token YOUR_BOT_TOKEN)");
+        println!();
+        if std::env::var("NO_BROWSER").is_err() {
+            let _ = open::that(&local_base);
+        }
+    }
     let deadline: Option<Instant> =
         run_minutes.map(|m| Instant::now() + Duration::from_secs(m * 60));
     let mut offset: i64 = 0;
@@ -3796,7 +4284,7 @@ mod tests {
         let bot = listener.local_addr().unwrap();
         tokio::spawn(server_task(listener, streams, Tg::new("test")));
         let http = reqwest::Client::new();
-        for path in ["/health", "/"] {
+        for path in ["/health"] {
             let r = http
                 .get(format!("http://{bot}{path}"))
                 .send()
@@ -4101,5 +4589,117 @@ mod tests {
         )];
         let (kept, hidden) = filter_relevant("qwerty", build_groups(&results));
         assert_eq!((kept.len(), hidden), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn local_mode_is_a_working_chat_without_telegram() {
+        local_enable();
+        let streams: StreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(server_task(listener, streams, Tg::new("test")));
+        let http = reqwest::Client::new();
+        let url = |p: &str| format!("http://{addr}{p}");
+        let post = |p: &str, body: Value| {
+            let http = http.clone();
+            let u = url(p);
+            async move {
+                http.post(u)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // the page
+        let page = http.get(url("/")).send().await.unwrap();
+        assert_eq!(page.status(), 200);
+        assert!(page.text().await.unwrap().contains("MahSurat Stream"));
+
+        // the user types: the bot receives it as a Telegram message update
+        post("/local/send", json!({"text": "avengers"})).await;
+        let ups = post("/fakebot/getUpdates", json!({"offset": 0, "timeout": 2})).await;
+        let first = &ups["result"][0];
+        assert_eq!(first["message"]["text"], "avengers");
+        assert_eq!(first["message"]["chat"]["id"], LOCAL_CHAT);
+        let next_offset = first["update_id"].as_i64().unwrap() + 1;
+
+        // the bot answers with buttons: the page can show them
+        let sent = post(
+            "/fakebot/sendMessage",
+            json!({"chat_id": LOCAL_CHAT, "text": "<b>Pick</b>", "parse_mode": "HTML",
+                   "reply_markup": {"inline_keyboard": [[{"text": "Go", "callback_data": "d:0"}]]}}),
+        )
+        .await;
+        let mid = sent["result"]["message_id"].as_i64().unwrap();
+        let state: Value = http
+            .get(url("/local/state?v=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let shown = state["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == mid)
+            .unwrap();
+        assert_eq!(shown["text"], "<b>Pick</b>");
+        assert_eq!(
+            shown["keyboard"]["inline_keyboard"][0][0]["callback_data"],
+            "d:0"
+        );
+
+        // the user presses the button: the bot gets a callback query
+        post("/local/click", json!({"message_id": mid, "data": "d:0"})).await;
+        let ups = post(
+            "/fakebot/getUpdates",
+            json!({"offset": next_offset, "timeout": 2}),
+        )
+        .await;
+        let cb = &ups["result"][0]["callback_query"];
+        assert_eq!(cb["data"], "d:0");
+        assert_eq!(cb["message"]["message_id"], mid);
+
+        // the bot edits and deletes messages (countdown, restart notice)
+        let edit = post(
+            "/fakebot/editMessageText",
+            json!({"chat_id": LOCAL_CHAT, "message_id": mid, "text": "Time left 05:59:55"}),
+        )
+        .await;
+        assert_eq!(edit["ok"], true);
+        post(
+            "/fakebot/deleteMessage",
+            json!({"chat_id": LOCAL_CHAT, "message_id": mid}),
+        )
+        .await;
+        let gone = post(
+            "/fakebot/editMessageText",
+            json!({"chat_id": LOCAL_CHAT, "message_id": mid, "text": "x"}),
+        )
+        .await;
+        assert_eq!(gone["ok"], false);
+
+        // other web pages cannot use it
+        let evil = http
+            .get(url("/local/state?v=0"))
+            .header("Host", "evil.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), 403);
+        let not_json = http
+            .post(url("/local/send"))
+            .body("text=hi")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_json.status(), 415);
     }
 }
